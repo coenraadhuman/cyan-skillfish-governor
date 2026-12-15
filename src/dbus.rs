@@ -1,8 +1,10 @@
 use crate::app_error::Result;
 use crate::governor::Governor;
+use crate::steamos;
 use log::{error, info};
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Duration;
 use zbus::blocking::connection::Builder as ConnectionBuilder;
 use zbus::fdo;
 
@@ -14,6 +16,9 @@ const RANGE_INTERFACE_NAME: &str = "com.cyanskillfish.Governor.Range";
 const CURRENT_RANGE_OBJECT_PATH: &str = "/com/cyanskillfish/Governor/Range/Current";
 const ALLOWED_RANGE_OBJECT_PATH: &str = "/com/cyanskillfish/Governor/Range/Allowed";
 const INITIAL_RANGE_OBJECT_PATH: &str = "/com/cyanskillfish/Governor/Range/Initial";
+const STEAMOS_OBJECT_PATH: &str = "/com/cyanskillfish/Governor/SteamOSManager";
+const STEAMOS_INTERFACE_NAME: &str = "com.steampowered.SteamOSManager1.GpuPerformanceLevel1";
+const STEAMOS_WATCH_INTERVAL: Duration = Duration::from_millis(250);
 
 struct PerformanceModeIface {
     state: Arc<Mutex<Governor>>,
@@ -36,6 +41,69 @@ struct ReadOnlyRangeIface {
 
 struct TestModeIface {
     state: Arc<Mutex<Governor>>,
+}
+
+struct SteamosGpuIface {
+    state: Arc<Mutex<Governor>>,
+}
+
+impl SteamosGpuIface {
+    fn with_state<R>(&self, f: impl FnOnce(&Governor) -> R) -> R {
+        let state = self.state.lock().expect("D-Bus state lock poisoned");
+        f(&state)
+    }
+
+    fn with_state_mut(
+        &self,
+        f: impl FnOnce(&mut Governor) -> crate::app_error::Result<()>,
+    ) -> zbus::Result<()> {
+        let mut gov = self.state.lock().map_err(|_| {
+            zbus::Error::FDO(Box::new(fdo::Error::Failed("state lock poisoned".into())))
+        })?;
+        f(&mut gov)
+            .map_err(|err| zbus::Error::FDO(Box::new(fdo::Error::InvalidArgs(err.to_string()))))
+    }
+}
+
+#[zbus::interface(name = "com.steampowered.SteamOSManager1.GpuPerformanceLevel1")]
+impl SteamosGpuIface {
+    #[zbus(property(emits_changed_signal = "const"))]
+    fn available_gpu_performance_levels(&self) -> Vec<String> {
+        steamos::Level::ALL
+            .iter()
+            .map(|level| level.as_str().to_string())
+            .collect()
+    }
+
+    #[zbus(property)]
+    fn gpu_performance_level(&self) -> String {
+        self.with_state(|state| state.steamos_state().level.as_str().to_string())
+    }
+
+    #[zbus(property)]
+    fn set_gpu_performance_level(&self, level: &str) -> zbus::Result<()> {
+        self.with_state_mut(|gov| gov.apply_steamos_level(steamos::Level::parse(level)?))
+    }
+
+    #[zbus(property)]
+    fn manual_gpu_clock(&self) -> u32 {
+        self.with_state(|state| state.steamos_state().manual_clock)
+    }
+
+    #[zbus(property)]
+    fn set_manual_gpu_clock(&self, clock: u32) -> zbus::Result<()> {
+        self.with_state_mut(|gov| gov.apply_manual_clock(clock))
+    }
+
+    #[zbus(property(emits_changed_signal = "const"))]
+    fn manual_gpu_clock_min(&self) -> u32 {
+        self.with_state(|state| *state.safe_range().start())
+    }
+
+    #[zbus(property(emits_changed_signal = "const"))]
+    fn manual_gpu_clock_max(&self) -> u32 {
+        self.with_state(|state| *state.safe_range().end())
+    }
 }
 
 #[zbus::interface(name = "com.cyanskillfish.Governor.PerformanceMode")]
@@ -282,9 +350,9 @@ pub struct DbusService;
 
 impl DbusService {
     /// Start the D-Bus service in a background thread
-    pub fn start(state: Arc<Mutex<Governor>>) -> Result<()> {
+    pub fn start(state: Arc<Mutex<Governor>>, steamos_manager: bool) -> Result<()> {
         std::thread::spawn(move || {
-            if let Err(e) = Self::run_service(state) {
+            if let Err(e) = Self::run_service(state, steamos_manager) {
                 error!("D-Bus service error: {}", e);
             }
         });
@@ -293,7 +361,7 @@ impl DbusService {
         Ok(())
     }
 
-    fn run_service(state: Arc<Mutex<Governor>>) -> Result<()> {
+    fn run_service(state: Arc<Mutex<Governor>>, steamos_manager: bool) -> Result<()> {
         let perf_iface = PerformanceModeIface {
             state: state.clone(),
         };
@@ -312,7 +380,7 @@ impl DbusService {
             state: state.clone(),
         };
 
-        let _connection = ConnectionBuilder::system()
+        let builder = ConnectionBuilder::system()
             .map_err(|err| format!("failed to create D-Bus system connection: {err}"))?
             .name(SERVICE_NAME)
             .map_err(|err| format!("failed to request D-Bus name {SERVICE_NAME}: {err}"))?
@@ -341,7 +409,24 @@ impl DbusService {
             .serve_at(OBJECT_PATH, test_iface)
             .map_err(|err| {
                 format!("failed to export D-Bus object {OBJECT_PATH} ({TEST_MODE_INTERFACE_NAME}): {err}")
-            })?
+            })?;
+        let builder = if steamos_manager {
+            builder
+                .serve_at(
+                    STEAMOS_OBJECT_PATH,
+                    SteamosGpuIface {
+                        state: state.clone(),
+                    },
+                )
+                .map_err(|err| {
+                    format!(
+                        "failed to export D-Bus object {STEAMOS_OBJECT_PATH} ({STEAMOS_INTERFACE_NAME}): {err}"
+                    )
+                })?
+        } else {
+            builder
+        };
+        let connection = builder
             .build()
             .map_err(|err| format!("failed to finalize D-Bus connection: {err}"))?;
 
@@ -377,8 +462,54 @@ impl DbusService {
             );
         }
 
+        if !steamos_manager {
+            info!("D-Bus SteamOS Manager interface disabled in configuration");
+            loop {
+                std::thread::park();
+            }
+        }
+
+        info!(
+            "D-Bus SteamOS Manager service ready: {} {} {}",
+            SERVICE_NAME, STEAMOS_OBJECT_PATH, STEAMOS_INTERFACE_NAME
+        );
+        Self::watch_steamos_state(&connection, &state)
+    }
+
+    fn watch_steamos_state(
+        connection: &zbus::blocking::Connection,
+        state: &Arc<Mutex<Governor>>,
+    ) -> Result<()> {
+        let iface = connection
+            .object_server()
+            .interface::<_, SteamosGpuIface>(STEAMOS_OBJECT_PATH)
+            .map_err(|err| format!("failed to find {STEAMOS_INTERFACE_NAME}: {err}"))?;
+        let read_state = || {
+            state
+                .lock()
+                .map(|gov| gov.steamos_state())
+                .map_err(|_| "state lock poisoned".to_string())
+        };
+        let mut previous = read_state()?;
         loop {
-            std::thread::park();
+            std::thread::sleep(STEAMOS_WATCH_INTERVAL);
+            let current = read_state()?;
+            let changes = steamos::changes(previous, current);
+            previous = current;
+            let emitter = iface.signal_emitter();
+            let iface = iface.get();
+            zbus::block_on(async {
+                if changes.level
+                    && let Err(err) = iface.gpu_performance_level_changed(emitter).await
+                {
+                    error!("failed to signal GpuPerformanceLevel change: {err}");
+                }
+                if changes.manual_clock
+                    && let Err(err) = iface.manual_gpu_clock_changed(emitter).await
+                {
+                    error!("failed to signal ManualGpuClock change: {err}");
+                }
+            });
         }
     }
 }

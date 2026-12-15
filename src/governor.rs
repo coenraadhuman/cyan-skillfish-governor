@@ -3,6 +3,8 @@ use crate::config::GovernorParams;
 use crate::gpu::GPU;
 use crate::gpu_frequency_fix::GpuFrequencyFix;
 use crate::gpu_usage_fix::GpuUsageFix;
+use crate::safe_range;
+use crate::steamos;
 use log::{debug, error, info};
 use std::ops::RangeInclusive;
 use std::time::Duration;
@@ -24,6 +26,7 @@ pub struct Governor {
     performance_mode: bool,
     test_mode: bool,
     target_cycle_interval: Duration,
+    manual_clock: u32,
 }
 
 impl Governor {
@@ -39,6 +42,7 @@ impl Governor {
         let requested_range = params.initial_frequency_range.clone();
         let startup_initial_range = params.initial_frequency_range.clone();
         let target_cycle_interval = params.adjustment_interval.clone();
+        let manual_clock = *startup_initial_range.end();
         Ok(Self {
             params,
             gpu,
@@ -54,6 +58,7 @@ impl Governor {
             performance_mode: false,
             test_mode: false,
             target_cycle_interval,
+            manual_clock,
         })
     }
 
@@ -135,7 +140,7 @@ impl Governor {
         self.performance_mode = value;
         self.test_mode = false;
         self.requested_range = if value {
-            self.params.allowed_frequency_range.clone()
+            self.safe_range()
         } else {
             self.startup_initial_range.clone()
         };
@@ -148,15 +153,7 @@ impl Governor {
     }
 
     pub fn apply_fixed_frequency_command(&mut self, frequency: u32) -> Result<()> {
-        if !self.params.allowed_frequency_range.contains(&frequency) {
-            return Err(format!(
-                "fixed frequency {} out of allowed range {}..={} MHz",
-                frequency,
-                *self.params.allowed_frequency_range.start(),
-                *self.params.allowed_frequency_range.end()
-            )
-            .into());
-        }
+        safe_range::check_frequency("fixed frequency", frequency, &self.safe_range())?;
 
         info!(
             "Performance mode enabled with fixed frequency request: {}",
@@ -189,30 +186,7 @@ impl Governor {
 
     pub fn apply_range_command(&mut self, min: u32, max: u32) -> Result<()> {
         self.test_mode = false;
-        let (allowed_min, allowed_max) = (
-            *self.params.allowed_frequency_range.start(),
-            *self.params.allowed_frequency_range.end(),
-        );
-
-        if min != 0 && !(allowed_min..=allowed_max).contains(&min) {
-            return Err(format!(
-                "min {} out of allowed range {}..={} MHz",
-                min, allowed_min, allowed_max
-            )
-            .into());
-        }
-
-        if max != 0 && !(allowed_min..=allowed_max).contains(&max) {
-            return Err(format!(
-                "max {} out of allowed range {}..={} MHz",
-                max, allowed_min, allowed_max
-            )
-            .into());
-        }
-
-        if min != 0 && max != 0 && min > max {
-            return Err(format!("invalid range: min {} > max {}", min, max).into());
-        }
+        safe_range::check_range_request(min, max, &self.safe_range())?;
 
         match (min, max) {
             (0, 0) => {
@@ -225,7 +199,7 @@ impl Governor {
                     self.requested_range.end()
                 );
             }
-            (0, ma) if self.params.allowed_frequency_range.contains(&ma) => {
+            (0, ma) => {
                 info!(
                     "Upper limit set to {} MHz, lower limit reset to initial value",
                     ma
@@ -238,7 +212,7 @@ impl Governor {
                     self.requested_range.end()
                 );
             }
-            (mi, 0) if self.params.allowed_frequency_range.contains(&mi) => {
+            (mi, 0) => {
                 info!(
                     "Lower limit set to {} MHz, upper limit reset to initial value",
                     mi
@@ -251,10 +225,7 @@ impl Governor {
                     self.requested_range.end()
                 );
             }
-            (mi, ma)
-                if self.params.allowed_frequency_range.contains(&mi)
-                    && self.params.allowed_frequency_range.contains(&ma) =>
-            {
+            (mi, ma) => {
                 info!("Frequency range set: min={} MHz, max={} MHz", mi, ma);
                 self.performance_mode = false;
                 self.requested_range = mi..=ma;
@@ -264,7 +235,6 @@ impl Governor {
                     self.requested_range.end()
                 );
             }
-            _ => unreachable!("range validation should have rejected invalid input"),
         }
         if self.max_freq > *self.requested_range.end() {
             self.max_freq = *self.requested_range.end();
@@ -374,6 +344,42 @@ impl Governor {
         self.performance_mode
     }
 
+    pub fn steamos_state(&self) -> steamos::State {
+        steamos::State {
+            level: steamos::Level::from_pinned(self.performance_mode),
+            manual_clock: self.manual_clock,
+        }
+    }
+
+    pub fn safe_range(&self) -> RangeInclusive<u32> {
+        safe_range::safe_range(
+            &self.params.allowed_frequency_range,
+            &self.startup_initial_range,
+        )
+    }
+
+    pub fn apply_steamos_level(&mut self, level: steamos::Level) -> Result<()> {
+        self.apply_steamos_command(steamos::command_for_level(level, self.manual_clock))
+    }
+
+    pub fn apply_manual_clock(&mut self, manual_clock: u32) -> Result<()> {
+        safe_range::check_frequency("manual GPU clock", manual_clock, &self.safe_range())?;
+        self.manual_clock = manual_clock;
+        match steamos::command_for_manual_clock(manual_clock, self.steamos_state().level) {
+            Some(command) => self.apply_steamos_command(command),
+            None => Ok(()),
+        }
+    }
+
+    fn apply_steamos_command(&mut self, command: steamos::Command) -> Result<()> {
+        match command {
+            steamos::Command::ResetRange => self.apply_range_command(0, 0),
+            steamos::Command::FixedFrequency(frequency) => {
+                self.apply_fixed_frequency_command(frequency)
+            }
+        }
+    }
+
     pub fn startup_initial_range(&self) -> RangeInclusive<u32> {
         self.startup_initial_range.clone()
     }
@@ -383,10 +389,8 @@ impl Governor {
     }
 
     pub fn allowed_range(&self) -> (u32, u32) {
-        (
-            *self.params.allowed_frequency_range.start(),
-            *self.params.allowed_frequency_range.end(),
-        )
+        let safe = self.safe_range();
+        (*safe.start(), *safe.end())
     }
 
     pub fn load_target(&self) -> (f64, f64) {
@@ -406,7 +410,7 @@ impl Governor {
     fn update_max_freq_for_temperature(&mut self) -> Result<u32> {
         let temp = self.gpu.read_temperature()?;
         if let Some(max_temp) = self.params.temperature.throttling_temp {
-            let min_freq = *self.params.allowed_frequency_range.start();
+            let min_freq = *self.safe_range().start();
             if temp > max_temp && self.max_freq > min_freq + self.params.significant_change {
                 self.max_freq -= self.params.significant_change;
                 debug!("throttling temp {temp} freq {}", self.max_freq);

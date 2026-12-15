@@ -6,6 +6,8 @@ mod governor;
 mod gpu;
 mod gpu_frequency_fix;
 mod gpu_usage_fix;
+mod safe_range;
+mod steamos;
 use app_error::{AppError, Result};
 use clap::Parser;
 use clap_verbosity_flag::{InfoLevel, Verbosity};
@@ -77,7 +79,7 @@ fn main() -> Result<()> {
 
     if config.dbus.enabled {
         info!("D-Bus service listening enabled");
-        dbus::DbusService::start(Arc::clone(&governor))?;
+        dbus::DbusService::start(Arc::clone(&governor), config.dbus.steamos_manager)?;
     } else {
         info!("D-Bus service listening disabled in configuration");
     }

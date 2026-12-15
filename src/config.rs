@@ -115,6 +115,7 @@ pub struct GpuConfig {
 
 pub struct DbusConfig {
     pub enabled: bool,
+    pub steamos_manager: bool,
 }
 
 pub struct FrequencyRangeConfig {
@@ -577,7 +578,19 @@ fn parse_dbus_config(config: &Table) -> DbusConfig {
             false
         });
 
-    DbusConfig { enabled }
+    let steamos_manager = dbus
+        .and_then(|t| t.get("steamos-manager"))
+        .map(|v| v.as_bool().ok_or("must be a boolean true or false"))
+        .unwrap_or(Ok(true))
+        .unwrap_or_else(|s| {
+            warn!("dbus.steamos-manager {s}, replaced with the default value of true");
+            true
+        });
+
+    DbusConfig {
+        enabled,
+        steamos_manager,
+    }
 }
 
 fn parse_frequency_range_config(config: &Table) -> FrequencyRangeConfig {
@@ -723,6 +736,20 @@ mod tests {
 
     fn parse_config(text: &str) -> Config {
         Config::new(Ok(text.to_string())).expect("config should parse")
+    }
+
+    #[test]
+    fn steamos_manager_interface_is_served_by_default() {
+        let cfg = parse_config("[dbus]\nenabled = true\n");
+
+        assert!(cfg.dbus.steamos_manager);
+    }
+
+    #[test]
+    fn steamos_manager_interface_can_be_switched_off() {
+        let cfg = parse_config("[dbus]\nenabled = true\nsteamos-manager = false\n");
+
+        assert!(!cfg.dbus.steamos_manager);
     }
 
     #[test]
