@@ -491,11 +491,18 @@ impl DbusService {
                 .map_err(|_| "state lock poisoned".to_string())
         };
         let mut previous = read_state()?;
+        let state_path = steamos::state_path(std::env::var("RUNTIME_DIRECTORY").ok().as_deref());
         loop {
             std::thread::sleep(STEAMOS_WATCH_INTERVAL);
             let current = read_state()?;
             let changes = steamos::changes(previous, current);
             previous = current;
+            if (changes.level || changes.manual_clock)
+                && let Some(path) = &state_path
+                && let Err(err) = steamos::save(path, current)
+            {
+                error!("failed to save the SteamOS Manager state: {err}");
+            }
             let emitter = iface.signal_emitter();
             let iface = iface.get();
             zbus::block_on(async {

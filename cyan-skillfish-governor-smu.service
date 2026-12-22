@@ -9,6 +9,8 @@ After=dev-cyan_skillfish_gpu.device
 
 [Service]
 ExecStart=/usr/bin/cyan-skillfish-governor-smu /etc/cyan-skillfish-governor-smu/config.toml
+RuntimeDirectory=cyan-skillfish-governor-smu
+RuntimeDirectoryPreserve=yes
 ManagedOOMPreference=avoid
 OOMScoreAdjust=-1000
 Restart=on-failure

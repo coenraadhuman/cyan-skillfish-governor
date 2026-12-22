@@ -365,6 +365,11 @@ impl Governor {
         }
     }
 
+    pub fn restore_steamos_state(&mut self, state: steamos::State) -> Result<()> {
+        self.apply_manual_clock(state.manual_clock)?;
+        self.apply_steamos_level(state.level)
+    }
+
     fn apply_steamos_command(&mut self, command: steamos::Command) -> Result<()> {
         match command {
             steamos::Command::ResetRange => self.apply_range_command(0, 0),

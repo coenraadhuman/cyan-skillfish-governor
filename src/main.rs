@@ -79,6 +79,9 @@ fn main() -> Result<()> {
 
     if config.dbus.enabled {
         info!("D-Bus service listening enabled");
+        if config.dbus.steamos_manager {
+            restore_steamos_state(&governor);
+        }
         dbus::DbusService::start(Arc::clone(&governor), config.dbus.steamos_manager)?;
     } else {
         info!("D-Bus service listening disabled in configuration");
@@ -129,6 +132,25 @@ fn run_control_loop(governor: &Arc<Mutex<Governor>>, shutdown_rx: &Receiver<()>)
         if elapsed < target_cycle_interval {
             std::thread::sleep(target_cycle_interval - elapsed);
         }
+    }
+}
+
+fn restore_steamos_state(governor: &Arc<Mutex<Governor>>) {
+    let saved = steamos::state_path(std::env::var("RUNTIME_DIRECTORY").ok().as_deref())
+        .and_then(|path| steamos::load(&path));
+    let Some(state) = saved else {
+        return;
+    };
+    match governor.lock() {
+        Ok(mut governor) => match governor.restore_steamos_state(state) {
+            Ok(()) => info!(
+                "Restored GPU performance level {} with manual clock {} MHz",
+                state.level.as_str(),
+                state.manual_clock
+            ),
+            Err(err) => error!("saved SteamOS Manager state not restored: {err}"),
+        },
+        Err(_) => error!("governor lock poisoned"),
     }
 }
 

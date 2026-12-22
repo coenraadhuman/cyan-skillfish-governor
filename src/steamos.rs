@@ -1,4 +1,7 @@
 use crate::app_error::Result;
+use std::path::{Path, PathBuf};
+
+const STATE_FILE_NAME: &str = "steamos-state";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
@@ -62,6 +65,41 @@ pub fn changes(previous: State, current: State) -> Changes {
         level: previous.level != current.level,
         manual_clock: previous.manual_clock != current.manual_clock,
     }
+}
+
+impl State {
+    pub fn to_text(self) -> String {
+        format!("{} {}\n", self.level.as_str(), self.manual_clock)
+    }
+
+    pub fn parse(text: &str) -> Result<State> {
+        let mut words = text.split_whitespace();
+        match (words.next(), words.next(), words.next()) {
+            (Some(level), Some(manual_clock), None) => Ok(State {
+                level: Level::parse(level)?,
+                manual_clock: manual_clock
+                    .parse()
+                    .map_err(|_| format!("unsupported manual GPU clock '{manual_clock}'"))?,
+            }),
+            _ => Err(format!("unsupported saved state '{}'", text.trim()).into()),
+        }
+    }
+}
+
+pub fn state_path(runtime_directory: Option<&str>) -> Option<PathBuf> {
+    runtime_directory?
+        .split(':')
+        .next()
+        .filter(|directory| !directory.is_empty())
+        .map(|directory| Path::new(directory).join(STATE_FILE_NAME))
+}
+
+pub fn save(path: &Path, state: State) -> std::io::Result<()> {
+    std::fs::write(path, state.to_text())
+}
+
+pub fn load(path: &Path) -> Option<State> {
+    State::parse(&std::fs::read_to_string(path).ok()?).ok()
 }
 
 #[cfg(test)]
@@ -156,5 +194,62 @@ mod tests {
                 manual_clock: true
             }
         );
+    }
+
+    const PINNED: State = State {
+        level: Level::Manual,
+        manual_clock: 1500,
+    };
+
+    #[test]
+    fn state_text_reads_back() {
+        assert_eq!(PINNED.to_text(), "manual 1500\n");
+        assert_eq!(State::parse("manual 1500\n").unwrap(), PINNED);
+    }
+
+    #[test]
+    fn damaged_state_text_is_refused() {
+        for text in [
+            "",
+            "manual",
+            "high 1500",
+            "manual fast",
+            "manual 1500 extra",
+        ] {
+            assert!(State::parse(text).is_err(), "{text:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn state_is_kept_in_the_first_runtime_directory() {
+        assert_eq!(
+            state_path(Some("/run/governor:/run/other")),
+            Some(PathBuf::from("/run/governor/steamos-state"))
+        );
+        assert_eq!(state_path(Some("")), None);
+        assert_eq!(state_path(None), None);
+    }
+
+    #[test]
+    fn saved_state_loads_back() {
+        let path = std::env::temp_dir().join(format!("steamos-state-{}", std::process::id()));
+
+        save(&path, PINNED).unwrap();
+        let loaded = load(&path);
+        std::fs::remove_file(&path).unwrap();
+
+        assert_eq!(loaded, Some(PINNED));
+    }
+
+    #[test]
+    fn missing_or_damaged_state_loads_as_nothing() {
+        let path = std::env::temp_dir().join(format!("steamos-damaged-{}", std::process::id()));
+
+        assert_eq!(load(&path), None);
+        std::fs::write(&path, "nonsense").unwrap();
+        let loaded = load(&path);
+        std::fs::remove_file(&path).unwrap();
+
+        assert_eq!(loaded, None);
     }
 }

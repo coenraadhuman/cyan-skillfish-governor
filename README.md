@@ -371,6 +371,8 @@ object_path = "/com/cyanskillfish/Governor/SteamOSManager"
 
 `PropertiesChanged` is sent for `GpuPerformanceLevel` and `ManualGpuClock` whatever changed them, including `PerformanceMode` calls and `cyan-skillfish-performance-mode`.
 
+The level and manual clock are saved in the service's runtime directory (`/run/cyan-skillfish-governor-smu/steamos-state`) and restored when the governor restarts, so a pinned clock survives a restart but not a reboot. A saved clock outside the safe range is ignored.
+
 ### TestMode Interface
 
 **Interface**: `com.cyanskillfish.Governor.TestMode` (root-only, requires authorization)
