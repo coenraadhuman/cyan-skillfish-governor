@@ -19,6 +19,7 @@ const INITIAL_RANGE_OBJECT_PATH: &str = "/com/cyanskillfish/Governor/Range/Initi
 const STEAMOS_OBJECT_PATH: &str = "/com/cyanskillfish/Governor/SteamOSManager";
 const STEAMOS_INTERFACE_NAME: &str = "com.steampowered.SteamOSManager1.GpuPerformanceLevel1";
 const STEAMOS_WATCH_INTERVAL: Duration = Duration::from_millis(250);
+const SERVICE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 struct PerformanceModeIface {
     state: Arc<Mutex<Governor>>,
@@ -352,9 +353,16 @@ impl DbusService {
     /// Start the D-Bus service in a background thread
     pub fn start(state: Arc<Mutex<Governor>>, steamos_manager: bool) -> Result<()> {
         std::thread::spawn(move || {
-            if let Err(e) = Self::run_service(state, steamos_manager) {
-                error!("D-Bus service error: {}", e);
-            }
+            retry_until_ok(
+                || Self::run_service(Arc::clone(&state), steamos_manager),
+                |err| {
+                    error!(
+                        "D-Bus service error, trying again in {} s: {err}",
+                        SERVICE_RETRY_INTERVAL.as_secs()
+                    );
+                    std::thread::sleep(SERVICE_RETRY_INTERVAL);
+                },
+            );
         });
 
         info!("D-Bus service thread started");
@@ -518,5 +526,36 @@ impl DbusService {
                 }
             });
         }
+    }
+}
+
+fn retry_until_ok<E>(
+    mut attempt: impl FnMut() -> std::result::Result<(), E>,
+    mut on_error: impl FnMut(E),
+) {
+    while let Err(err) = attempt() {
+        on_error(err);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::retry_until_ok;
+
+    #[test]
+    fn a_failing_service_is_tried_again_until_it_runs() {
+        let mut attempts = 0;
+        let mut errors = Vec::new();
+
+        retry_until_ok(
+            || {
+                attempts += 1;
+                if attempts < 3 { Err(attempts) } else { Ok(()) }
+            },
+            |err| errors.push(err),
+        );
+
+        assert_eq!(attempts, 3);
+        assert_eq!(errors, vec![1, 2]);
     }
 }
